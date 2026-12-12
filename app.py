@@ -1,15 +1,26 @@
 import os
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List
+
 import streamlit as st
 from google import genai
 from pydantic import BaseModel, Field
+
+from db import create_thread, get_messages, get_threads, init_db, save_message
 
 MODEL_NAME = "gemini-3.5-flash-lite"
 
 
 def load_api_key() -> str:
+    try:
+        secret_key = str(st.secrets.get("GEMINI_API_KEY", "")).strip()
+        if secret_key:
+            return secret_key
+    except Exception:
+        pass
+
     key_file = Path(__file__).resolve().parent / "api key of gemini.txt"
     if key_file.exists():
         for line in key_file.read_text(encoding="utf-8").splitlines():
@@ -27,7 +38,7 @@ client = genai.Client(api_key=load_api_key())
 MODE_INSTRUCTIONS = {
     "Auto": (
         "Detect what the student needs from their question (concept explanation, step-by-step guide, "
-        "comparison, debugging help, or practice quiz) and format the answer clearly for that exact type."
+        "comparison, debugging help, quiz grading, or practice quiz) and format the answer clearly for that exact type."
     ),
     "Concept": (
         "Explain the core idea in plain language first, connect it to the notes, give a concrete example, "
@@ -46,8 +57,10 @@ MODE_INSTRUCTIONS = {
         "and note an edge case to watch out for."
     ),
     "Quiz Me": (
-        "Create 2–3 focused practice questions based on the notes and topic, with hints or clear explanations "
-        "so the student can test themselves."
+        "Create 2–3 focused practice questions based on the notes and topic WITHOUT revealing the answers yet "
+        "so the student can attempt them first. If the previous tutor message already asked quiz questions and "
+        "the student is replying with answers, grade each attempted question (Correct, Partially Correct, or "
+        "Needs Review), show the score, and explain why each answer is right or wrong."
     ),
 }
 
@@ -104,7 +117,7 @@ def writer_node(state: WorkflowState) -> WorkflowState:
     Selected mode: {state.mode}
     Style instructions: {mode_rule}
 
-    Conversation history so far (use this to answer follow-up doubts and track multiple topics discussed in this session):
+    Conversation history so far (use this to answer follow-up doubts, grade quiz answers, and track multiple topics):
     {state.history_text}
 
     Reference notes (use when relevant; if something is not in the notes, note clearly that it uses general fundamentals):
@@ -114,8 +127,10 @@ def writer_node(state: WorkflowState) -> WorkflowState:
     {state.critique}
 
     Formatting & tutor rules:
-    - If the student asks about multiple topics or follow-up doubts, organize each topic clearly with headings or bullet points while connecting back to earlier explanations when relevant.
-    - End your response with 1–2 short, helpful follow-up prompts (for example, checking understanding, offering a quick practice question, or asking whether to go deeper on a topic or move to another topic).
+- If the previous tutor message gave quiz questions and the student is submitting answers, grade every attempted question clearly (Correct, Partially Correct, or Needs Review), state the score, and explain why each answer is right or wrong.
+- When generating a new quiz, ask 2–3 clear practice questions without spoiling the answers right away so the student can try first.
+- If the student asks about multiple topics or follow-up doubts, organize each topic clearly with headings or bullet points while connecting back to earlier explanations when relevant.
+- End your response with 1–2 short, helpful follow-up prompts (for example, checking understanding, offering a quick practice question, or asking whether to go deeper on a topic or move to another topic).
     """
     response = client.models.generate_content(
         model=MODEL_NAME,
@@ -138,9 +153,9 @@ def verifier_node(state: WorkflowState) -> WorkflowState:
     {state.history_text}
 
     Check:
-    1. Does it directly and helpfully answer what the student asked (including any follow-up doubts or multiple topics)?
-    2. Does it match the requested mode/style without unnecessary fluff, and include a helpful follow-up prompt at the end?
-    3. Is it accurate and consistent with the reference notes and earlier turns?
+1. Does it directly and helpfully answer what the student asked (including follow-up doubts, quiz answers/grading, or multiple topics)?
+2. Does it match the requested mode/style without unnecessary fluff, and include a helpful follow-up prompt at the end?
+3. Is it accurate and consistent with the reference notes and earlier turns?
 
     Draft to review:
     {state.draft}
@@ -178,22 +193,47 @@ def run_workflow(topic: str, mode: str, history_text: str) -> WorkflowState:
 
 
 st.set_page_config(page_title="Self-Checking AI Study Agent", layout="centered")
-st.title("Self-Checking AI Study Agent")
-st.caption("Multi-step workflow: Researcher → Writer → Verifier (with session memory & follow-ups)")
+init_db()
 
+if "sid" not in st.query_params:
+    st.query_params["sid"] = str(uuid.uuid4())[:8]
+device_id = str(st.query_params["sid"])
+
+if "current_thread_id" not in st.session_state:
+    st.session_state.current_thread_id = None
 if "messages" not in st.session_state:
     st.session_state.messages = []
 
+st.title("Self-Checking AI Study Agent")
+st.caption("Multi-step workflow: Researcher → Writer → Verifier (with saved topics & quiz grading)")
+
 with st.sidebar:
     st.header("Study Session Controls")
+    if st.button("+ New Study Session", use_container_width=True):
+        st.session_state.current_thread_id = None
+        st.session_state.messages = []
+        st.rerun()
+
     mode_input = st.selectbox(
         "Choose how you want it explained:",
         options=list(MODE_INSTRUCTIONS.keys()),
     )
     show_traces = st.checkbox("Show Agent Execution Trace", value=False)
-    if st.button("New Study Session"):
-        st.session_state.messages = []
-        st.rerun()
+
+    st.subheader("Past Topics")
+    past_threads = get_threads(device_id)
+    if not past_threads:
+        st.caption("No saved topics yet. Ask a doubt to start.")
+    else:
+        for thread in past_threads:
+            if st.button(
+                thread["title"],
+                key=f"thread_{thread['id']}",
+                use_container_width=True,
+            ):
+                st.session_state.current_thread_id = thread["id"]
+                st.session_state.messages = get_messages(thread["id"])
+                st.rerun()
 
 for msg in st.session_state.messages:
     with st.chat_message(msg["role"]):
@@ -203,12 +243,16 @@ for msg in st.session_state.messages:
                 for entry in msg["logs"]:
                     st.write(f"- {entry}")
 
-user_prompt = st.chat_input("Ask a topic, multiple topics, or a follow-up doubt...")
+user_prompt = st.chat_input("Ask a topic, multiple topics, a follow-up doubt, or quiz answers...")
 
 if user_prompt and user_prompt.strip():
     clean_prompt = user_prompt.strip()
     history_before_turn = format_history(st.session_state.messages)
 
+    if st.session_state.current_thread_id is None:
+        st.session_state.current_thread_id = create_thread(device_id, clean_prompt)
+
+    save_message(st.session_state.current_thread_id, "user", clean_prompt)
     st.session_state.messages.append({"role": "user", "content": clean_prompt})
     with st.chat_message("user"):
         st.markdown(clean_prompt)
@@ -222,6 +266,7 @@ if user_prompt and user_prompt.strip():
                 for entry in final_state.logs:
                     st.write(f"- {entry}")
 
+    save_message(st.session_state.current_thread_id, "assistant", final_state.draft)
     st.session_state.messages.append(
         {
             "role": "assistant",

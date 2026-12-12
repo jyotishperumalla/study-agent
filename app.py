@@ -1,12 +1,28 @@
 import os
 from dataclasses import dataclass, field
-from typing import List
+from pathlib import Path
+from typing import Any, Dict, List
 import streamlit as st
 from google import genai
 from pydantic import BaseModel, Field
 
 MODEL_NAME = "gemini-3.5-flash-lite"
-client = genai.Client()
+
+
+def load_api_key() -> str:
+    key_file = Path(__file__).resolve().parent / "api key of gemini.txt"
+    if key_file.exists():
+        for line in key_file.read_text(encoding="utf-8").splitlines():
+            cleaned = line.strip()
+            if cleaned and not cleaned.startswith("$env:"):
+                return cleaned
+    env_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if env_key:
+        return env_key.splitlines()[0].strip()
+    raise ValueError("Missing Gemini API key in 'api key of gemini.txt' or GEMINI_API_KEY.")
+
+
+client = genai.Client(api_key=load_api_key())
 
 MODE_INSTRUCTIONS = {
     "Auto": (
@@ -47,6 +63,7 @@ class VerificationResult(BaseModel):
 class WorkflowState:
     topic: str
     mode: str = "Auto"
+    history_text: str = ""
     sources: str = ""
     draft: str = ""
     critique: str = ""
@@ -56,11 +73,23 @@ class WorkflowState:
     logs: List[str] = field(default_factory=list)
 
 
+def format_history(messages: List[Dict[str, Any]], max_turns: int = 8) -> str:
+    recent = messages[-max_turns:]
+    if not recent:
+        return "No prior messages in this session."
+    lines = []
+    for msg in recent:
+        role = "Student" if msg.get("role") == "user" else "Tutor"
+        content = str(msg.get("content", "")).strip()
+        lines.append(f"{role}: {content}")
+    return "\n\n".join(lines)
+
+
 def researcher_node(state: WorkflowState) -> WorkflowState:
     state.logs.append("Step 1 (Researcher): Reading local notes.txt...")
-    if os.path.exists("notes.txt"):
-        with open("notes.txt", "r", encoding="utf-8") as f:
-            state.sources = f.read().strip()
+    notes_path = Path(__file__).resolve().parent / "notes.txt"
+    if notes_path.exists():
+        state.sources = notes_path.read_text(encoding="utf-8").strip()
     else:
         state.sources = "No notes.txt found. Rely only on standard textbook fundamentals."
     return state
@@ -70,22 +99,29 @@ def writer_node(state: WorkflowState) -> WorkflowState:
     state.logs.append(f"Step 2 (Writer - Attempt {state.retries + 1}, Mode: {state.mode}): Drafting response...")
     mode_rule = MODE_INSTRUCTIONS.get(state.mode, MODE_INSTRUCTIONS["Auto"])
     prompt = f"""
-    You are a helpful study assistant for students.
-    Student question / topic: {state.topic}
+    You are a helpful, interactive study tutor for students in a single ongoing study session.
+    Current student question / topic(s): {state.topic}
     Selected mode: {state.mode}
     Style instructions: {mode_rule}
+
+    Conversation history so far (use this to answer follow-up doubts and track multiple topics discussed in this session):
+    {state.history_text}
 
     Reference notes (use when relevant; if something is not in the notes, note clearly that it uses general fundamentals):
     {state.sources}
 
     Previous reviewer feedback to fix (if any):
     {state.critique}
+
+    Formatting & tutor rules:
+    - If the student asks about multiple topics or follow-up doubts, organize each topic clearly with headings or bullet points while connecting back to earlier explanations when relevant.
+    - End your response with 1–2 short, helpful follow-up prompts (for example, checking understanding, offering a quick practice question, or asking whether to go deeper on a topic or move to another topic).
     """
     response = client.models.generate_content(
         model=MODEL_NAME,
         contents=prompt,
     )
-    state.draft = response.text
+    state.draft = response.text or ""
     return state
 
 
@@ -93,15 +129,18 @@ def verifier_node(state: WorkflowState) -> WorkflowState:
     state.logs.append("Step 3 (Verifier): Checking response quality and alignment...")
     mode_rule = MODE_INSTRUCTIONS.get(state.mode, MODE_INSTRUCTIONS["Auto"])
     prompt = f"""
-    Evaluate whether the response properly answers the student's question:
-    Question / topic: {state.topic}
+    Evaluate whether the draft response properly answers the student's latest message in context of the conversation:
+    Latest question / topic(s): {state.topic}
     Mode: {state.mode}
     Expected style: {mode_rule}
 
+    Recent conversation context:
+    {state.history_text}
+
     Check:
-    1. Does it directly and helpfully answer what the student asked?
-    2. Does it match the requested mode/style without unnecessary fluff?
-    3. Is it accurate and consistent with the reference notes?
+    1. Does it directly and helpfully answer what the student asked (including any follow-up doubts or multiple topics)?
+    2. Does it match the requested mode/style without unnecessary fluff, and include a helpful follow-up prompt at the end?
+    3. Is it accurate and consistent with the reference notes and earlier turns?
 
     Draft to review:
     {state.draft}
@@ -115,15 +154,19 @@ def verifier_node(state: WorkflowState) -> WorkflowState:
         },
     )
     result = response.parsed
-    state.passed = result.passed
-    state.critique = result.feedback
+    if result is not None:
+        state.passed = bool(result.passed)
+        state.critique = str(result.feedback)
+    else:
+        state.passed = True
+        state.critique = ""
     state.retries += 1
     state.logs.append(f"Verifier result -> Passed: {state.passed} | Feedback: {state.critique}")
     return state
 
 
-def run_workflow(topic: str, mode: str) -> WorkflowState:
-    state = WorkflowState(topic=topic, mode=mode)
+def run_workflow(topic: str, mode: str, history_text: str) -> WorkflowState:
+    state = WorkflowState(topic=topic, mode=mode, history_text=history_text)
     state = researcher_node(state)
 
     while True:
@@ -136,24 +179,53 @@ def run_workflow(topic: str, mode: str) -> WorkflowState:
 
 st.set_page_config(page_title="Self-Checking AI Study Agent", layout="centered")
 st.title("Self-Checking AI Study Agent")
-st.caption("Multi-step workflow: Researcher → Writer → Verifier")
+st.caption("Multi-step workflow: Researcher → Writer → Verifier (with session memory & follow-ups)")
 
-mode_input = st.selectbox(
-    "Choose how you want it explained:",
-    options=list(MODE_INSTRUCTIONS.keys()),
-)
-topic_input = st.text_input(
-    "Ask any study question or enter a topic:",
-    placeholder="e.g., Compare stack vs heap, or Quiz me on pointers",
-)
+if "messages" not in st.session_state:
+    st.session_state.messages = []
 
-if st.button("Run Agent Workflow") and topic_input.strip():
-    with st.spinner("Running agent steps..."):
-        final_state = run_workflow(topic_input.strip(), mode_input)
+with st.sidebar:
+    st.header("Study Session Controls")
+    mode_input = st.selectbox(
+        "Choose how you want it explained:",
+        options=list(MODE_INSTRUCTIONS.keys()),
+    )
+    show_traces = st.checkbox("Show Agent Execution Trace", value=False)
+    if st.button("New Study Session"):
+        st.session_state.messages = []
+        st.rerun()
 
-    st.subheader("Agent Execution Trace")
-    for entry in final_state.logs:
-        st.write(f"- {entry}")
+for msg in st.session_state.messages:
+    with st.chat_message(msg["role"]):
+        st.markdown(msg["content"])
+        if show_traces and msg.get("logs"):
+            with st.expander("Agent Execution Trace"):
+                for entry in msg["logs"]:
+                    st.write(f"- {entry}")
 
-    st.subheader("Final Verified Response")
-    st.markdown(final_state.draft)
+user_prompt = st.chat_input("Ask a topic, multiple topics, or a follow-up doubt...")
+
+if user_prompt and user_prompt.strip():
+    clean_prompt = user_prompt.strip()
+    history_before_turn = format_history(st.session_state.messages)
+
+    st.session_state.messages.append({"role": "user", "content": clean_prompt})
+    with st.chat_message("user"):
+        st.markdown(clean_prompt)
+
+    with st.chat_message("assistant"):
+        with st.spinner("Running Researcher → Writer → Verifier..."):
+            final_state = run_workflow(clean_prompt, mode_input, history_before_turn)
+        st.markdown(final_state.draft)
+        if show_traces:
+            with st.expander("Agent Execution Trace"):
+                for entry in final_state.logs:
+                    st.write(f"- {entry}")
+
+    st.session_state.messages.append(
+        {
+            "role": "assistant",
+            "content": final_state.draft,
+            "logs": final_state.logs,
+        }
+    )

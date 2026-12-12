@@ -1,0 +1,1 @@
+In C, a pointer stores the memory address of another variable. Using the address-of operator (&) gets a variable's memory address, and using the dereference operator (*) accesses or modifies the value stored at that address. A common mistake is using an uninitialized pointer, which can cause undefined behavior or a segmentation fault.
